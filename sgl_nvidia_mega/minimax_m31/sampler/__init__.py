@@ -104,7 +104,11 @@ SGLANG_MIRRORS = {
     # layout, a no-op context without attention DP or context parallelism, which
     # the spec refuses
     "srt/speculative/dspark_components/dspark_draft_sampler.py:"
-    "DsparkDraftSampler._markov_block": ("043aea5cbc7f483a", "547b47e00faa8479"),
+    "DsparkDraftSampler._markov_block": (
+        "043aea5cbc7f483a",
+        "547b47e00faa8479",
+        "e5f9704f837c821e",
+    ),
     "srt/models/dspark.py:DSparkDraftMixin.compute_base_logits": "151cd4b4e14a868b",
     "srt/speculative/dspark_components/dspark_draft.py:draft_markov_block": (
         "c769d1e609a182fe",

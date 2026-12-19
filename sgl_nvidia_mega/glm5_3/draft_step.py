@@ -184,6 +184,8 @@ SGLANG_MIRRORS = {
         "e1252fa344af3720",
         # Sharded logits layouts apply to target verify, not to this full-vocab draft.
         "0e5c746c153dc91b",
+        # sgl-project/sglang#55187: cross-replica VP sharded target verify.
+        "aafc0f92a25d4ba7",
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",

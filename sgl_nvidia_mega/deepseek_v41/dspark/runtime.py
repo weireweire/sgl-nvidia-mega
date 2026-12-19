@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_left
+from functools import partial
 
 import torch
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
@@ -14,6 +15,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
 from sglang.srt.layers.attention.graph_variants import (
     create_dsv41_candidate_graph_variants,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
@@ -23,6 +25,9 @@ from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.draft_worker_common import build_block_pos_offsets
 from sglang.srt.speculative.dspark_components.dspark_draft import make_next_draft_input
+from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
+    make_draft_sampler_buffers,
+)
 from sglang.srt.speculative.dspark_components.dspark_observability import InfoSegment
 from sglang.srt.speculative.dspark_components.dspark_planner import alloc_verify_window
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
@@ -46,8 +51,13 @@ from sgl_nvidia_mega.deepseek_v41.dspark.kernels.blockwise_rejection import (
 from sgl_nvidia_mega.deepseek_v41.dspark.protocol import DSPARK_BINDINGS
 from sgl_nvidia_mega.deepseek_v41.dspark.sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
+    sampling_accept_commit_lens,
 )
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext, VerifyEpilogue
+from sgl_nvidia_mega.deepseek_v41.dspark.vocab_parallel import (
+    VocabParallelVerify,
+    vocab_parallel_verify_supported,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +89,11 @@ class DSparkRuntime:
         )
         self._proposer = pull("proposer")
         self._resolve_draft_sampler = lambda: pull("draft_sampler")
+        self._greedy_draft = pull("greedy_draft")
+        self._sharded_accept = pull("sharded_accept")
+        self._set_draft_sampler_buffers = pull("set_draft_sampler_buffers")
+        self._draft_sampler_buffers = None
+        self._vocab_parallel = None
         self._block_pos_offsets = build_block_pos_offsets(
             length=self.verify_num_draft_tokens, device=self.device
         )
@@ -173,6 +188,25 @@ class DSparkRuntime:
             target_built=built,
             draft_built=draft_built,
         )
+        target_lps = [
+            module
+            for module in self.model_runner.model.modules()
+            if isinstance(module, LogitsProcessor)
+        ]
+        if (
+            len(target_lps) == 1
+            and self._rejection_noise is not None
+            and not get_spec().speculative_use_block_verification
+            and vocab_parallel_verify_supported(
+                tp_size=parallel.tp_size,
+                vocab_size=target_lps[0].vocab_size,
+            )
+        ):
+            self._vocab_parallel = VocabParallelVerify(
+                logits_processor=target_lps[0],
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                max_bs=max(self._capture_bs),
+            )
         self._verify_epilogue = VerifyEpilogue(
             max_bs=max(self._capture_bs),
             verify_num_draft_tokens=self.verify_num_draft_tokens,
@@ -181,6 +215,7 @@ class DSparkRuntime:
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
             deferred_draft_kv=self._deferred_draft_kv,
+            vocab_parallel=self._vocab_parallel,
             commit_ctx=CommitContext(
                 draft_model=self.draft_model,
                 block_pos_offsets=self._block_pos_offsets,
@@ -203,6 +238,30 @@ class DSparkRuntime:
             device=self.device,
             rejection_noise=self._rejection_noise,
         )
+        if (
+            self._verify_epilogue._skips_disarmed_epilogue
+            and envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
+            and self.draft_model.markov_head is not None
+        ):
+            self._draft_sampler_buffers = make_draft_sampler_buffers(
+                model=self.draft_model,
+                gamma=self.gamma,
+                max_bs=self._verify_epilogue.max_bs,
+                device=self.device,
+                greedy_draft=self._greedy_draft,
+                sharded_accept=self._sharded_accept,
+            )
+            self._set_draft_sampler_buffers(self._draft_sampler_buffers)
+            self._verify_epilogue.attach_sampled_fold(
+                partial(
+                    sampling_accept_commit_lens,
+                    draft_sampler=self._draft_sampler_buffers,
+                    epilogue=self._verify_epilogue,
+                    tp_sync=self._tp_sync,
+                    block_verification=get_spec().speculative_use_block_verification,
+                    rejection_noise=self._rejection_noise,
+                )
+            )
         self.target_graph_runner = bind(
             TargetGraphRunner,
             gate=self._gate,
@@ -258,6 +317,37 @@ class DSparkRuntime:
             self._early.discard()
         if self._deferred_draft_kv is not None:
             self._deferred_draft_kv.disarm()
+
+    def _sampled_fold_step(self, *, bs: int, eligible: bool, sampling_info) -> bool:
+        bufs = self._draft_sampler_buffers
+        if not eligible or bufs is None:
+            return False
+        draft_sampler = self._resolve_draft_sampler()
+        if (
+            draft_sampler is None
+            or draft_sampler.params is not bufs.params
+            or draft_sampler.step_logits is not bufs.step_logits
+            or sampling_info.facts.watermark
+        ):
+            return False
+        epilogue = self._verify_epilogue
+        graph_bs = min((b for b, _ in epilogue.static_io if b >= bs), default=None)
+        if graph_bs is None:
+            return False
+        if all(
+            key in epilogue.sampled_fold_io
+            for key in epilogue.static_io
+            if key[0] == graph_bs
+        ):
+            return True
+        reason = "the target verify graph cannot switch accept branches"
+        if reason not in self._declines:
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DSpark sampled accept stays outside target verify: %s", reason
+                )
+            self._declines.add(reason)
+        return False
 
     def _sampling_graph_eligible(
         self,
@@ -460,6 +550,7 @@ class DSparkRuntime:
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
                 )
+        sampled_fold = False
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -477,7 +568,29 @@ class DSparkRuntime:
                     self._verify_epilogue is not None
                     and self._verify_planner.mode_value == "static"
                 ):
-                    self._verify_epilogue.begin_static_step(bs, fold_eligible)
+                    sampled_fold = self._sampled_fold_step(
+                        bs=bs,
+                        eligible=not fold_eligible
+                        and self._sampling_graph_eligible(
+                            proposal_folded=proposal.folded,
+                            sampling_info=sampling_info,
+                            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                        ),
+                        sampling_info=sampling_info,
+                    )
+                    if (
+                        sampled_fold
+                        and simulate_bonus_sampling_info is not None
+                        and not (
+                            self._sim_draw_ahead and self._verify_epilogue.simulate_fold
+                        )
+                    ):
+                        self._verify_epilogue.begin_sim_bonus(
+                            bs, simulate_bonus_sampling_info.temperatures[:bs]
+                        )
+                    self._verify_epilogue.begin_static_step(
+                        bs, fold_eligible, sampled=sampled_fold
+                    )
                 target_verify = self._verify_executor.run_non_compact(
                     batch=batch,
                     draft_input=draft_input,
@@ -493,6 +606,25 @@ class DSparkRuntime:
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        sampled_region_eligible = (
+            not folded_accept
+            and can_run_cuda_graph
+            and not run_compact
+            and self._sampling_graph_eligible(
+                proposal_folded=proposal.folded,
+                sampling_info=sampling_info,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
+        )
+        if (
+            self._vocab_parallel is not None
+            and logits_output.next_token_logits is not None
+        ):
+            logits_output.next_token_logits = epilogue.materialize_verify_logits(
+                logits_output.next_token_logits,
+                graph_replayed=can_run_cuda_graph,
+                keep_shard=sampled_fold or sampled_region_eligible,
+            )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
@@ -505,16 +637,18 @@ class DSparkRuntime:
         if facts.edits_logits:
             sampling_info = info
         region_accept = None
-        if (
-            not folded_accept
-            and can_run_cuda_graph
-            and not run_compact
-            and self._sampling_graph_eligible(
-                proposal_folded=proposal.folded,
-                sampling_info=sampling_info,
-                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+        region_engram = False
+        if sampled_fold and can_run_cuda_graph:
+            graph_bs = min(b for b, _ in epilogue.static_io if b >= bs)
+            io = epilogue.static_io.get(
+                (graph_bs, logits_output.hidden_states.data_ptr())
             )
-        ):
+            assert (
+                io is not None and target_logits.data_ptr() == io.logits.data_ptr()
+            ), "the folded sampling accept read another replay's logits"
+            region_accept = epilogue.read_accept(bs)
+            region_engram = epilogue.sampled_fold_engram
+        elif sampled_region_eligible:
             if simulate_bonus_sampling_info is not None:
                 epilogue.begin_sim_bonus(
                     bs, simulate_bonus_sampling_info.temperatures[:bs]
@@ -524,6 +658,14 @@ class DSparkRuntime:
                 target_logits=target_logits,
                 target_hidden=logits_output.hidden_states,
             )
+            region_engram = self._sampling_accept_graph.committed_engram
+            if (
+                region_accept is None
+                and self._vocab_parallel is not None
+                and self._vocab_parallel.is_shard(target_logits)
+            ):
+                target_logits = self._vocab_parallel.gather(target_logits)
+                logits_output.next_token_logits = target_logits
         graph_accept = folded_accept or region_accept is not None
         if graph_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
@@ -559,9 +701,7 @@ class DSparkRuntime:
             self._deferred_draft_kv.note_staged(batch.reqs)
         engram_in_graph = (
             folded_accept and not run_compact and epilogue.folds_engram_commit
-        ) or (
-            region_accept is not None and self._sampling_accept_graph.committed_engram
-        )
+        ) or (region_accept is not None and region_engram)
         # The static verify graph committed the engram history when it folded the accept.
         if not engram_in_graph:
             self.model_runner.ngram_embedding_manager.update_after_verify(
@@ -715,6 +855,7 @@ SGLANG_READS = {
     ),
     "srt/configs/model_config.py": ("uses_compressed_kv_attention", "hf_config"),
     "srt/environ.py": (
+        "SGLANG_DSPARK_FOLDED_PROPOSAL",
         "SGLANG_DSPARK_SIMULATE_FOLD",
         "SGLANG_SIMULATE_ACC_GREEDY",
         "SGLANG_SIMULATE_ACC_LEN",
@@ -725,9 +866,11 @@ SGLANG_READS = {
         "create_dsv41_candidate_graph_variants",
     ),
     "srt/layers/logits_processor.py": (
+        "LogitsProcessor",
         "hidden_states",
         "next_token_logits",
         "sampling_mask_output",
+        "vocab_size",
     ),
     "srt/managers/hisparse_coordinator.py": ("commit_spec_accept_lens",),
     "srt/managers/overlap_utils.py": (
@@ -760,7 +903,13 @@ SGLANG_READS = {
         "sampling_pipeline",
         "token_to_kv_pool",
     ),
-    "srt/runtime_context.py": ("get_exec", "get_parallel", "get_spec", "tp_rank"),
+    "srt/runtime_context.py": (
+        "get_exec",
+        "get_parallel",
+        "get_spec",
+        "tp_rank",
+        "tp_size",
+    ),
     "srt/sampling/sampling_batch_info.py": (
         "SamplingBatchInfo",
         "all_greedy",
@@ -771,6 +920,7 @@ SGLANG_READS = {
         "truncates",
         "temperatures",
         "vocab_size",
+        "watermark",
     ),
     "srt/sampling/sampling_pipeline.py": (
         "adjust",
@@ -808,6 +958,11 @@ SGLANG_READS = {
         "make_next_draft_input",
         "propose(before_forward)",
         "verify_ids",
+    ),
+    "srt/speculative/dspark_components/dspark_draft_sampler.py": (
+        "make_draft_sampler_buffers",
+        "params",
+        "step_logits",
     ),
     "srt/speculative/dspark_components/dspark_observability.py": (
         "InfoSegment",

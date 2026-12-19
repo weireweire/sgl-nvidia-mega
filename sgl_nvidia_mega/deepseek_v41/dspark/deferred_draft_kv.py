@@ -66,6 +66,8 @@ class DeferredDraftKVStore:
         self._staged_reqs: tuple = ()
         # Host: a forked projection the static epilogue has not joined yet.
         self._proj_unjoined = False
+        # Host: the static epilogue joined this graph's projection; a second branch may too.
+        self._proj_rejoinable = False
         # Host, capture only: forked stores the draft's first KV store has not joined yet.
         self._fork_unjoined = False
         # Draft graph batch sizes whose capture recorded the forked stores.
@@ -114,14 +116,40 @@ class DeferredDraftKVStore:
                 buf[:n].copy_(kv)
             self._proj_done.record()
         self._proj_unjoined = True
+        self._proj_rejoinable = False
 
-    def join_projection(self) -> bool:
-        """In the static epilogue: wait for this graph's projection; False if none ran."""
-        if not self._proj_unjoined:
+    def join_projection(self, *, again: bool = False) -> bool:
+        """In the static epilogue: wait for this graph's projection; False if none ran.
+        ``again``: a second epilogue branch waits for the projection the first joined."""
+        ready = self._proj_rejoinable if again else self._proj_unjoined
+        if not ready:
             return False
         torch.cuda.current_stream().wait_event(self._proj_done)
         self._proj_unjoined = False
+        self._proj_rejoinable = True
         return True
+
+    def will_join(self, *, again: bool = False) -> bool:
+        """Whether ``join_projection(again=again)`` would join a projection now."""
+        return self._proj_rejoinable if again else self._proj_unjoined
+
+    def stage_targets(
+        self, *, cache_loc: torch.Tensor, positions: torch.Tensor, with_state_slot: bool
+    ):
+        """``stage()`` operands for a launch that stages the commit itself."""
+        from sgl_nvidia_mega.deepseek_v41.dspark.kernels.sampled_accept_tail import (
+            CommitStage,
+        )
+
+        self._with_state_slot = with_state_slot
+        return CommitStage(
+            cache_loc=cache_loc,
+            positions=positions,
+            cache_loc_dst=self.cache_loc,
+            positions_dst=self.positions,
+            commit_lens_dst=self.commit_lens,
+            state_slot_dst=self.state_slot if with_state_slot else None,
+        )
 
     def stage(
         self,
@@ -274,6 +302,7 @@ class DeferredDraftKVStore:
         self._staged_reqs = ()
         self._fork_unjoined = False
         self._proj_unjoined = False
+        self._proj_rejoinable = False
 
 
 def _capturing() -> bool:

@@ -52,6 +52,8 @@ def _runtime():
     obj._build_refusal = ""
     obj._declines = set()
     obj._deferred_draft_kv = None
+    obj._draft_sampler_buffers = None
+    obj._vocab_parallel = None
     obj._gate = RoundGate()
     return obj
 
@@ -366,7 +368,9 @@ def test_verify_step_commits_round_data(
     result = obj.decode_round(batch, on_publish=publish)
     assert not obj._gate.open
     # Only an all-greedy step without a logits stage accepts in the verify graph.
-    epilogue.begin_static_step.assert_called_once_with(bs, path == "folded")
+    epilogue.begin_static_step.assert_called_once_with(
+        bs, path == "folded", sampled=False
+    )
     assert logprobs.call_count == int(batch.return_logprob)
     assert barrier.call_count == int(first_row_only)
     expected_lens = torch.tensor([1, 1] if first_row_only else [2, 1])
@@ -449,11 +453,15 @@ def test_binding_constructs_the_runtime_with_only_declared_worker_reads(
         _simulated_num_correct_drafts=scalar,
         _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
         _draft_sampler=None,
+        _greedy_draft=False,
+        _sharded_accept=False,
+        set_draft_sampler_buffers=lambda b: None,
     )
     parallel = NS(
         attn_dp_enabled=setup.get("attn_dp_enabled", False),
         pp_size=setup.get("pp_size", 1),
         tp_rank=0,
+        tp_size=1,
     )
     monkeypatch.setattr(runtime, "get_parallel", lambda: parallel)
     monkeypatch.setattr(
@@ -569,6 +577,7 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
             attn_backend=None,
             decode_cuda_graph_runner=None,
             prefill_cuda_graph_runner=None,
+            model=torch.nn.Linear(1, 1),
             model_config=NS(
                 hf_text_config=text_config,
                 hf_config=NS(architectures=["DeepseekV4ForCausalLMDSpark"]),
@@ -582,6 +591,8 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
         for is_draft in (False, True)
     ]
     target_runner, draft_runner = runners
+    draft_model = torch.nn.Linear(1, 1)
+    draft_model.markov_head = None
     worker = NS(
         device="cuda",
         gamma=2,
@@ -589,7 +600,7 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
         target_worker=NS(model_runner=target_runner, random_seed=7),
         model_runner=target_runner,
         draft_model_runner=draft_runner,
-        draft_model=torch.nn.Linear(1, 1),
+        draft_model=draft_model,
         _kv_injector=object(),
         _tp_sync=NS(enabled=lambda site: False),
         _draft_context=nullcontext,
@@ -601,6 +612,9 @@ def test_construction_reads_no_pool_and_binds_both_graph_runners(
         _simulated_num_correct_drafts=torch.zeros(1, dtype=torch.int64),
         _proposer=NS(propose=lambda **kw: None, draft_block_ids_view=lambda **kw: None),
         _draft_sampler=None,
+        _greedy_draft=False,
+        _sharded_accept=False,
+        set_draft_sampler_buffers=lambda b: None,
     )
     binding = host.DSparkBinding(worker, runtime.DSPARK_BINDINGS)
     with (

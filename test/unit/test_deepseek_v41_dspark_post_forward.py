@@ -46,6 +46,18 @@ def _epilogue_for_accept(*, fused, bs, stride, history):
     epi._tp_sync = SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False)
     epi.folds_engram_commit = False
     epi.static_io = {}
+    epi.greedy_full_logits = {}
+    epi.sampled_fold_io = set()
+    epi.vocab_parallel = None
+    epi.deferred_draft_kv = None
+    epi._skips_disarmed_epilogue = False
+    epi._sampled_fold_accept = None
+    epi._sampled_fold_gate = None
+    epi._sampled_fold_stream = None
+    epi.sampled_fold_engram = False
+    epi._relay_taken = False
+    epi._commit_tail = None
+    epi._commit_tail_taken = False
     epi.future_relay = SimpleNamespace(
         new_seq_lens=torch.zeros(64, dtype=torch.int64),
         output_tokens=torch.zeros(64, dtype=torch.int64),
@@ -54,6 +66,7 @@ def _epilogue_for_accept(*, fused, bs, stride, history):
     epi.commit_ctx = SimpleNamespace(
         resolve_engram_hasher=lambda: SimpleNamespace(history=history),
         resolve_pool=lambda: object(),
+        resolve_req_to_token=None,
     )
     return epi
 

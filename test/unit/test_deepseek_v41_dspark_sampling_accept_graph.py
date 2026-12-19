@@ -6,6 +6,7 @@ eager one at the same generator state, and greedy / ineligible steps never route
 import contextlib
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import msgspec
 import pytest
@@ -24,6 +25,54 @@ def _tp_sync():
     sync = SpecTpSync.__new__(SpecTpSync)
     sync._sites = frozenset()
     return sync
+
+
+@pytest.mark.parametrize(
+    ("greedy_skippable", "sampled_skippable"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_sampled_fold_requires_both_regions_to_be_skippable(
+    monkeypatch, greedy_skippable, sampled_skippable
+):
+    epi = dspark_verify.VerifyEpilogue(
+        max_bs=1, verify_num_draft_tokens=STRIDE, device="cpu", tp_sync=_tp_sync()
+    )
+    monkeypatch.setattr(dspark_verify.SKIPPABLE, "enabled", {})
+    epi._skips_disarmed_epilogue = True
+    epi.attach_sampled_fold(Mock())
+    epilogue_stream = Mock()
+    monkeypatch.setattr(epi, "_fork_sampled_fold", Mock())
+    monkeypatch.setattr(epi, "run_static", Mock(return_value=False))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: epilogue_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: contextlib.nullcontext())
+
+    def region(group=dspark_verify.SKIPPABLE.DEFAULT):
+        return contextlib.nullcontext(
+            greedy_skippable
+            if group == dspark_verify.SKIPPABLE.DEFAULT
+            else sampled_skippable
+        )
+
+    monkeypatch.setattr(dspark_verify.SKIPPABLE, "region", region)
+    hidden = torch.zeros(STRIDE, 1)
+    epi._static_epilogue(
+        SimpleNamespace(next_token_logits=hidden, hidden_states=hidden),
+        SimpleNamespace(
+            batch_size=1,
+            input_ids=torch.zeros(STRIDE, dtype=torch.long),
+            seq_lens=None,
+            req_pool_indices=None,
+            out_cache_loc=None,
+            positions=None,
+        ),
+    )
+    folded = greedy_skippable and sampled_skippable
+    assert epi.run_static.call_count == 1 + folded
+    assert epi._fork_sampled_fold.called == greedy_skippable
+    assert epilogue_stream.wait_stream.called == greedy_skippable
+    assert epi.sampled_fold_io == ({(1, hidden.data_ptr())} if folded else set())
 
 
 # ---------------------------------------------------------------- GPU parity

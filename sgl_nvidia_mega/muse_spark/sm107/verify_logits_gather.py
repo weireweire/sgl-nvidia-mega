@@ -42,6 +42,7 @@ from sgl_nvidia_mega.muse_spark.components import bed, pull_bounded
 SGLANG_READS = {
     "srt/layers/logits_processor.py": (
         "LogitsProcessor",
+        "_lm_head_vp_group",
         "_mask_invalid_vocab_columns",
         "final_logit_softcapping",
         "finish_deferred_gather",
@@ -64,7 +65,10 @@ SGLANG_READS = {
 }
 # The deferred gather this component replaces: the method and the NCCL gather + softcap body it runs
 SGLANG_MIRRORS = {
-    "srt/layers/logits_processor.py:LogitsProcessor.finish_deferred_gather": "8fb158375ef3e690",
+    "srt/layers/logits_processor.py:LogitsProcessor.finish_deferred_gather": (
+        "8fb158375ef3e690",
+        "d9efcfa67050f6dc",
+    ),
     "srt/layers/logits_processor.py:LogitsProcessor._gather_softcap_fused": "c8612025360649dc",
 }
 
@@ -175,6 +179,8 @@ def gather_stacked(group, local: torch.Tensor):
 
 
 def _eligible(lp, logits: torch.Tensor) -> str | None:
+    if lp._lm_head_vp_group is not None:
+        return "lm_head_vp_group"
     if not (
         logits.is_cuda
         and logits.dtype == torch.float32

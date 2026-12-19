@@ -503,6 +503,8 @@ def test_the_draft_capture_leaves_the_deferred_kv_disarmed(monkeypatch):
 def test_a_recapture_drops_what_the_previous_runner_left_in_the_stores(monkeypatch):
     epi = object.__new__(VerifyEpilogue)
     epi.static_io = {}
+    epi.greedy_full_logits = {}
+    epi.sampled_fold_io = set()
     region = DsparkSamplingAcceptGraph(
         epilogue=epi,
         resolve_draft_sampler=lambda: None,

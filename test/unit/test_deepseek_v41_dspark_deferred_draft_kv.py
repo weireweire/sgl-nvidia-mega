@@ -292,7 +292,7 @@ class TestEpilogueStagesOnlyAfterItsProjection(CustomTestCase):
         if ring:
             injector.swa_ring_size = 8
         deferred_draft_kv = _deferred_draft_kv(injector, device)
-        deferred_draft_kv.join_projection = lambda: projected
+        deferred_draft_kv.join_projection = lambda again=False: projected
         if ring:
             deferred_draft_kv._one_launch_stage = True
         epilogue = DsparkVerifyEpilogue(

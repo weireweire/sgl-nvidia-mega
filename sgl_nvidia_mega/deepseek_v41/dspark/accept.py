@@ -13,9 +13,14 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptSampling,
     SelectMixedAccept,
 )
-from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
-    accept_sampling_sharded,
-)
+try:
+    from sglang.kernels.ops.communication.dspark_sharded_accept import (
+        accept_sampling_sharded,
+    )
+except ImportError:
+    from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
+        accept_sampling_sharded,
+    )
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -230,6 +235,7 @@ SGLANG_READS = {
         "bonus",
         "cap_trim_lens",
     ),
+    "kernels/ops/communication/dspark_sharded_accept.py|"
     "kernels/ops/speculative/dspark/sharded_accept_hip.py": (
         "accept_sampling_sharded",
     ),
